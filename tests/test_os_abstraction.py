@@ -11,7 +11,7 @@ from guardian.os_abstraction import (
     UbuntuAdapter,
     detect_os_adapter,
 )
-from guardian.runner import CommandRunner
+from guardian.runner import CmdResult, CommandRunner
 
 
 def _write_os_release(root: Path, content: str) -> None:
@@ -91,3 +91,31 @@ def test_detect_generic_linux_graceful_degradation(tmp_path: Path):
     adapter.setup_php_repository({"8.4": "8.4.1"})
     ok, _ = adapter.install_php_branch("8.4", ["cli"])
     assert ok is False
+
+
+def test_apache_restarts_once_after_php_module_activation(tmp_path: Path, monkeypatch):
+    _write_os_release(tmp_path, 'ID=debian\nVERSION_ID="13"\n')
+    (tmp_path / "run" / "systemd" / "system").mkdir(parents=True)
+    dependency = "Considering dependency mpm_prefork for php8.6:\nModule mpm_prefork already enabled\n"
+    activation = "Enabling module php8.6.\nTo activate the new configuration, you need to run:\n  systemctl restart apache2"
+    replies = {"a2enmod": dependency + activation, "systemctl": "active"}
+    commands = []
+
+    def fake_run(cmd, **_kwargs):
+        commands.append(" ".join(cmd))
+        return CmdResult(cmd=cmd, returncode=0, stdout=replies[cmd[0]], stderr="")
+
+    runner = CommandRunner()
+    monkeypatch.setattr(runner, "run", fake_run)
+    adapter = detect_os_adapter(runner, root_prefix=tmp_path)
+
+    adapter.set_local_php_engine(True, "8.6")
+    adapter.reload_service("apache2")
+    assert commands[-1] == "systemctl restart apache2"
+    adapter.reload_service("apache2")
+    assert commands[-1] == "systemctl reload apache2"
+
+    replies["a2enmod"] = dependency + "Module php8.6 already enabled"
+    adapter.set_local_php_engine(True, "8.6")
+    adapter.reload_service("apache2")
+    assert commands[-1] == "systemctl reload apache2"

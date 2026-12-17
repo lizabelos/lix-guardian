@@ -9,7 +9,7 @@ import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
     from guardian.runner import CommandRunner
@@ -105,6 +105,7 @@ class OSAdapter(ABC):
         self.info = info
         self.runner = runner
         self.root_prefix = root_prefix
+        self._restart_required: Set[str] = set()
 
     @property
     @abstractmethod
@@ -235,17 +236,20 @@ class OSAdapter(ABC):
         return res.ok and res.stdout.strip() == "active"
 
     def reload_service(self, service_name: str) -> Tuple[bool, str]:
+        """Reload an active service, or restart it if a pending change cannot be loaded on the fly."""
         if not self.has_systemd:
             logger.debug("Systemd non actif : reload de %s ignore (validation syntaxique uniquement).", service_name)
             return True, "systemd inactive (skipped reload)"
         if not self.is_service_active(service_name):
             logger.info("Service %s non actif : reload ignore apres validation.", service_name)
             return True, f"{service_name} not active (skipped reload)"
-        res = self.runner.run(["systemctl", "reload", service_name], check=False, timeout=30)
+        action = "restart" if service_name in self._restart_required else "reload"
+        res = self.runner.run(["systemctl", action, service_name], check=False, timeout=120)
         if not res.ok:
             diag = "\n".join(x for x in (res.stdout, res.stderr) if x).strip()
             return False, diag
-        return True, "reloaded"
+        self._restart_required.discard(service_name)
+        return True, f"{action}ed"
 
     # ----- Package & CVE Introspection -----
     @abstractmethod

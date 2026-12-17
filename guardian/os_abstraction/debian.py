@@ -379,7 +379,10 @@ class DebianAdapter(OSAdapter):
 
     def set_local_php_engine(self, enable: bool, branch: Optional[str] = None) -> None:
         if enable and branch:
-            self.runner.run(["a2enmod", f"php{branch}"], check=False, timeout=20)
+            res = self.runner.run(["a2enmod", f"php{branch}"], check=False, timeout=20)
+            if "restart" in res.stdout:
+                # a2enmod asks for it: PHP >= 8.5 crashes every Apache worker when first loaded by a reload.
+                self._restart_required.add(self.apache_service_name)
         else:
             mods_enabled = self.apache_base_dir / "mods-enabled"
             for mod_file in sorted(glob.glob(str(mods_enabled / "php*.load"))):
