@@ -51,6 +51,7 @@ class ExecutionContext:
     findings: List[Dict[str, Any]] = field(default_factory=list)
     transactions: List[TransactionOutcome] = field(default_factory=list)
     blocked_proxy_hosts: Set[str] = field(default_factory=set)
+    osv_failed_runs: int = 0
     drift_detected: bool = False
     non_compliant: bool = False
 

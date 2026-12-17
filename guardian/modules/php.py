@@ -34,6 +34,13 @@ INTERNAL_PROBE_SSL_CTX.verify_mode = ssl.CERT_NONE
 # Strict TLS context for external security intelligence endpoints (php.net, api.osv.dev).
 EXTERNAL_API_SSL_CTX = ssl.create_default_context()
 
+# Latest release of every supported branch. Unlike "index.php?json&version=X.Y", which the php.net CDN
+# caches for 30 days, this endpoint reflects security releases within minutes.
+PHP_NET_ACTIVE_RELEASES_URL = "https://www.php.net/releases/active.php"
+
+# OSV has no native PHP ecosystem: Bitnami is the one tracking CVEs by upstream PHP version.
+OSV_PHP_PACKAGE = {"name": "php", "ecosystem": "Bitnami"}
+
 NON_PHP_SERVER_PATTERNS = re.compile(
     r"\b(Werkzeug|gunicorn|uvicorn|daphne|waitress|tornado|TwistedWeb|Jetty|WildFly|Kestrel|"
     r"Cowboy|Express|Next\.js|Python|WEBrick|Puma|Unicorn)\b",
@@ -85,49 +92,19 @@ def get_installed_php_version(ctx: "ExecutionContext") -> Optional[str]:
 def fetch_php_net_state(ctx: "ExecutionContext", max_failures: int = 3):
     """Query php.net supported branches and latest patch versions with fault-tolerant caching."""
     headers = {"User-Agent": f"LIX-Guardian/{__version__}"}
-    supported_branches: Set[str] = set()
     state = ctx.load_state()
     php_cache = state.setdefault("php_net", {})
     warnings: List[str] = []
 
     try:
-        html_sup = http_fetch_with_retries(
-            "https://www.php.net/supported-versions.php", headers=headers, timeout=8, retries=2
-        )
-        for tr in re.finditer(r'<tr\s+class=["\'](?:stable|security)["\'][^>]*>(.*?)</tr>', html_sup, re.S | re.I):
-            m = re.search(r'<a[^>]*>\s*(\d+\.\d+)\s*</a>', tr.group(1), re.I)
-            if m:
-                supported_branches.add(m.group(1))
-
-        raw_json = http_fetch_with_retries(
-            "https://www.php.net/releases/index.php?json", headers=headers, timeout=8, retries=2
-        )
-        main_data = json.loads(raw_json)
-
-        latest_overall_ver: Optional[str] = None
-        for _, info in main_data.items():
-            if isinstance(info, dict) and "version" in info:
-                v = info["version"]
-                if not latest_overall_ver or version_tuple(v) > version_tuple(latest_overall_ver):
-                    latest_overall_ver = v
-
-        if not latest_overall_ver:
-            raise RuntimeError("Impossible de determiner la derniere version PHP depuis php.net.")
-
-        if not supported_branches:
-            maj, min_v, _ = version_tuple(latest_overall_ver)
-            for m_idx in range(max(0, min_v - 3), min_v + 1):
-                supported_branches.add(f"{maj}.{m_idx}")
-
-        supported_versions: Dict[str, str] = {}
-        for branch in sorted(supported_branches, key=version_tuple):
-            url_b = f"https://www.php.net/releases/index.php?json&version={branch}"
-            raw_b = http_fetch_with_retries(url_b, headers=headers, timeout=8, retries=2)
-            b_data = json.loads(raw_b)
-            ver = b_data.get("version")
-            if not ver:
-                raise RuntimeError(f"Aucune version retournee par php.net pour la branche {branch}")
-            supported_versions[branch] = ver
+        raw_json = http_fetch_with_retries(PHP_NET_ACTIVE_RELEASES_URL, headers=headers, timeout=8, retries=2)
+        supported_versions: Dict[str, str] = {
+            branch: release["version"]
+            for branches in json.loads(raw_json).values()
+            for branch, release in branches.items()
+        }
+        if not supported_versions:
+            raise RuntimeError("Aucune branche PHP active retournee par php.net.")
 
         min_branch_str = sorted(supported_versions.keys(), key=version_tuple)[0]
         max_branch_str = sorted(supported_versions.keys(), key=version_tuple)[-1]
@@ -193,7 +170,11 @@ def evaluate_php_version(
     force_test: bool = False,
     is_local: bool = False,
 ) -> Tuple[bool, str, List[str]]:
-    """Evaluate whether a PHP version is healthy, EOL, outdated, or vulnerable on OSV."""
+    """
+    Evaluate whether a PHP version is healthy, EOL, outdated, or vulnerable on OSV.
+
+    Strict policy: an unsafe version is reported even when no package repository ships a fix yet.
+    """
     supported_versions, min_supported_branch, latest_ver, php_net_err, _ = php_net_state
     reasons: List[str] = []
 
@@ -207,9 +188,6 @@ def evaluate_php_version(
     if re.search(r"(rc|alpha|beta|dev)", installed_version, re.I):
         reasons.append(f"Version de pre-version/test non autorisee en production ({installed_version}).")
 
-    # Detect distro-packaged PHP (e.g. 8.3.6-0ubuntu0.24.04.3) where upstream version lags due to distro backports.
-    is_distro_backport_pkg = is_local and bool(re.search(r"(ubuntu|deb|el\d|remi)", installed_version, re.I))
-
     if not branch or version_tuple(branch)[:2] < min_supported_branch:
         min_b_str = f"{min_supported_branch[0]}.{min_supported_branch[1]}"
         reasons.append(
@@ -222,7 +200,7 @@ def evaluate_php_version(
         required_ver = latest_ver
     else:
         required_ver = supported_versions[branch]
-        if version_tuple(installed_version) < version_tuple(required_ver) and not is_distro_backport_pkg:
+        if version_tuple(installed_version) < version_tuple(required_ver):
             reasons.append(
                 f"Version obsolete : PHP {installed_version} est installe alors que php.net requiert PHP {required_ver}."
             )
@@ -236,7 +214,7 @@ def evaluate_php_version(
 
     try:
         osv_url = "https://api.osv.dev/v1/query"
-        payload = json.dumps({"version": query_ver, "package": {"name": "php", "ecosystem": "GIT"}}).encode("utf-8")
+        payload = json.dumps({"version": query_ver, "package": OSV_PHP_PACKAGE}).encode("utf-8")
         raw_osv = http_fetch_with_retries(
             osv_url,
             data=payload,
@@ -258,21 +236,23 @@ def evaluate_php_version(
                     if str(cve).startswith("CVE-")
                 ):
                     continue
-            vuln_ids.append(vid)
+            vuln_ids.append(aliases[0] if aliases else vid)
 
-        osv_state["failures"] = 0
+        ctx.osv_failed_runs = osv_state["failures"] = 0
         osv_cache[installed_version] = vuln_ids
         ctx.save_state(state)
-        for vuln_id in vuln_ids:
-            reasons.append(f"Vulnerabilite active referencee sur OSV.dev : {vuln_id}")
+        if vuln_ids:
+            reasons.append(f"Vulnerabilites actives referencees sur OSV.dev : {', '.join(vuln_ids)}")
     except Exception as exc:
-        failures = int(osv_state.get("failures", 0)) + 1
-        osv_state["failures"] = failures
+        # An outage counts once per run, however many PHP versions are evaluated.
+        failures = ctx.osv_failed_runs or int(osv_state.get("failures", 0)) + 1
+        ctx.osv_failed_runs = osv_state["failures"] = failures
         ctx.save_state(state)
         if failures <= max_failures:
             logger.warning("api.osv.dev injoignable (%s) — echec %d/%d tolere.", exc, failures, max_failures)
-            for vuln_id in osv_cache.get(installed_version, []):
-                reasons.append(f"Vulnerabilite active referencee sur OSV.dev (cache) : {vuln_id}")
+            cached_ids = osv_cache.get(installed_version)
+            if cached_ids:
+                reasons.append(f"Vulnerabilites actives referencees sur OSV.dev (cache) : {', '.join(cached_ids)}")
         else:
             osv_err = f"api.osv.dev est injoignable depuis {failures} executions ({exc})."
             logger.error(osv_err)
