@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Backward-compatible executable entry point for LIX Guardian (php_guardian)."""
+
+import sys
+
+from guardian.cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,43 @@
+# =====================================================================
+# Exemple de configuration locale par serveur (/etc/guardian/local.conf)
+# Contient uniquement les specificites de la machine et les parametres de sync.
+# =====================================================================
+
+[host]
+# Roles actifs sur cette machine : php, apache, crypto
+roles = php, apache, crypto
+# true sur un reverse-proxy pur ou serveur sans PHP local
+disable_local_php = false
+static_fallback_dir = /var/www/mainlix
+
+[sync]
+enabled = true
+policy_url = https://infra.lix.polytechnique.fr/guardian/global.conf
+# auth_token_file = /etc/guardian/sync.token
+# ca_bundle = /etc/ssl/certs/lix-ca.crt
+# hmac_secret_file = /etc/guardian/sync.hmac.key
+timeout_seconds = 10
+max_sync_failures = 4
+
+# Surcharges additives optionnelles locales :
+# [php]
+# extra_internal_allowed_ips = 10.250.0.0/16
+#
+# [crypto]
+# extra_deny_tls_groups = secp521r1
+#
+# Optionnel : sur le serveur principal servant Guardian via Apache (--publish-apache) :
+# [distribution]
+# enabled = true
+# web_dir = /var/www/guardian
+# url_path = /guardian
+# public_base_url = https://infra.lix.polytechnique.fr/guardian
+# restrict_to_internal_ips = true
+#
+# Optionnel : pilotage local des miroirs statiques WordPress (activer uniquement sur le frontal Apache) :
+# [wordpress_static]
+# enabled = true
+# default_mode = shield
+# fallback_sites = blog-inscriptions.lix.polytechnique.fr
+# fast_timer_enabled = true
+# fast_timer_minutes = 5

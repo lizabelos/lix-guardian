@@ -1,0 +1,61 @@
+# =====================================================================
+# Exemple de politique globale centralisee LIX Guardian
+# A heberger sur un serveur HTTPS interne (ex: https://infra.lix.polytechnique.fr/guardian/global.conf)
+# =====================================================================
+
+[alerts]
+alert_email = sysres@lix.polytechnique.fr
+alert_cooldown_hours = 24
+send_recovery_email = true
+
+[php]
+upgrade_to_latest_branch = false
+check_proxied_servers = true
+block_unexposed_php = false
+bypass_maintenance_for_internal_ips = true
+internal_allowed_ips = 193.55.176 192.168.112 129.104.71 129.104.77 129.104.78 129.104.0.0/16 10.200.0.0/16
+max_api_failures = 3
+static_fallback_backends = sagittarius.lix.polytechnique.fr
+
+[apache]
+enabled = true
+auto_security_update = true
+alert_on_unpatched_cve = true
+min_alert_severity = high
+hardening_enabled = true
+hide_server_tokens = true
+disable_trace = true
+security_headers = true
+protect_sensitive_files = true
+
+[crypto]
+enabled = true
+services = auto
+# Profils integres : modern_pqc, pqc_strict, zero_ecc_pure, zero_ecc_absolute, compat
+profile = modern_pqc
+# Exemples de bascule d'urgence ou de controle fin :
+# deny_families = ecc_pure
+# deny_ssh_kex = ecdh-sha2-nistp256, ecdh-sha2-nistp384, ecdh-sha2-nistp521
+# prefer_tls_groups = X25519MLKEM768, SecP256r1MLKEM768, X25519, ffdhe4096
+openvpn_tls_crypt_v2_mode = audit
+auto_generate_rsa4096_hostkey = true
+
+[update]
+enabled = true
+manifest_url = https://infra.lix.polytechnique.fr/guardian/manifest.json
+channel = stable
+auto_sync_systemd = true
+
+[wordpress_static]
+enabled = true
+# Mode par defaut : shield (bouclier statique permanent pour Internet, IPs internes sur WP dynamique)
+# ou fallback (dynamique tant que sain, bascule statique automatique en cas de souci PHP)
+default_mode = shield
+storage_root = /var/www/guardian-static
+# Surcharges par site (VirtualHost, host/sous-chemin, ou backend interne) :
+# fallback_sites = wiki-wp.lix.polytechnique.fr
+# excluded_sites = intranet-prive.lix.polytechnique.fr
+fast_change_detection = true
+full_refresh_minutes = 60
+fast_timer_enabled = false
+fast_timer_minutes = 5

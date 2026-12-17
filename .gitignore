@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Tests / build
+.pytest_cache/
+dist/
+build/
+
+# Secrets (ne jamais versionner)
+.env
+*.key
+*.pem
+*.token
+*.hmac

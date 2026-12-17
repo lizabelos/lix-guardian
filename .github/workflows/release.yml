@@ -1,0 +1,52 @@
+name: Build and Release Guardian
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python3 -m pip install --upgrade pip pytest
+
+      - name: Run test suite
+        run: pytest -v tests
+
+      - name: Build standalone zipapp release (YYYY.MM.BUILD)
+        run: |
+          python3 build_release.py --build-number "${{ github.run_number }}"
+          ./dist/php_guardian --self-check
+          ./dist/php_guardian --version
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(python3 -c 'import json; print(json.load(open("dist/manifest.json"))["version"])')
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/php_guardian dist/php_guardian.sha256 dist/manifest.json --clobber
+          else
+            gh release create "$TAG" \
+              dist/php_guardian \
+              dist/php_guardian.sha256 \
+              dist/manifest.json \
+              --title "LIX Guardian ${VERSION}" \
+              --notes "Build automatique GitHub Actions #${{ github.run_number }} (${GITHUB_SHA::7})."
+          fi
