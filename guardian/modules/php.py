@@ -310,6 +310,16 @@ def get_internal_ip_apache_expr(internal_allowed_ips: str) -> str:
     return " || ".join(ip_conds)
 
 
+def get_php_request_expr(cfg) -> str:
+    """Match the requests meant for PHP. Static mirrors hold none, even at addresses such as "/index.php/page/"."""
+    suffixes = "php|phtml|phar|php[0-9]*|inc"
+    mirrors = re.escape(str(cfg.wordpress_static.storage_root))
+    return (
+        f"(%{{REQUEST_FILENAME}} =~ m#\\.({suffixes})$#i || %{{REQUEST_URI}} =~ m#\\.({suffixes})(/|$)#i)"
+        f" && !(%{{REQUEST_FILENAME}} =~ m#^{mirrors}/#)"
+    )
+
+
 def build_local_php_exposure_conf(
     installed_ver: str,
     cfg,
@@ -335,8 +345,7 @@ def build_local_php_exposure_conf(
 
     php_block = (
         '<Location "/">\n'
-        '  <If "%{REQUEST_FILENAME} =~ m#\\.(php|phtml|phar|php[0-9]*|inc)$#i || '
-        '%{REQUEST_URI} =~ m#\\.(php|phtml|phar|php[0-9]*|inc)(/|$)#i">\n'
+        f'  <If "{get_php_request_expr(cfg)}">\n'
         "    Require all denied\n"
         "  </If>\n"
         "</Location>"
@@ -351,13 +360,13 @@ def build_local_php_exposure_conf(
 
 
 def get_local_hostnames(ctx: "ExecutionContext") -> Set[str]:
-    names = {"127.0.0.1", "localhost", "::1"}
-    for cmd in (["hostname"], ["hostname", "-f"], ["hostname", "-A"]):
-        res = ctx.runner.run(cmd, read_only=True, check=False, timeout=5)
-        for part in res.stdout.split():
-            if part.strip():
-                names.add(part.strip().lower())
-    return names
+    """Names of this very server, asked once per run: "hostname -A" takes seconds when DNS is slow."""
+    if not ctx.local_hostnames:
+        ctx.local_hostnames = {"127.0.0.1", "localhost", "::1"}
+        for cmd in (["hostname"], ["hostname", "-f"], ["hostname", "-A"]):
+            res = ctx.runner.run(cmd, read_only=True, check=False, timeout=5)
+            ctx.local_hostnames.update(res.stdout.lower().split())
+    return ctx.local_hostnames
 
 
 def discover_apache_proxies(ctx: "ExecutionContext") -> Dict[str, Dict[str, Set]]:
@@ -1095,8 +1104,7 @@ class PhpGuardianModule(GuardianModule):
                 "  DirectoryIndex index.html index.htm index.php\n"
                 "</IfModule>\n"
                 '<Location "/">\n'
-                '  <If "%{REQUEST_FILENAME} =~ m#\\.(php|phtml|phar|php[0-9]*|inc)$#i || '
-                '%{REQUEST_URI} =~ m#\\.(php|phtml|phar|php[0-9]*|inc)(/|$)#i">\n'
+                f'  <If "{get_php_request_expr(cfg)}">\n'
                 f'    ErrorDocument 403 "{inline_html}"\n'
                 f'    ErrorDocument 503 "{inline_html}"\n'
                 "    Require all denied\n"
@@ -1141,10 +1149,6 @@ class PhpGuardianModule(GuardianModule):
                     "  </If>\n"
                     "</Location>\n"
                 )
-                for wp_dir in wp_dirs:
-                    tx.stage_write(wp_dir / ".php_maintenance", "\n".join(reasons or ["Maintenance PHP"]) + "\n", mode=0o644)
-                    adapter.enable_apache_modules(["substitute", "filter"])
-                    conf_blocks.append(build_static_fallback_banner_block(wp_dir, reasons))
             else:
                 conf_blocks.append(
                     '<Location "/">\n'
@@ -1155,11 +1159,19 @@ class PhpGuardianModule(GuardianModule):
                     "</Location>\n"
                 )
 
-        # Clean .php_maintenance flags on WordPress mirrors whose backend returned to healthy state.
+        # A WordPress mirror is in maintenance while its backend is blocked, be it this very server.
+        blocked_reasons = {host: info[2] for host, info in blocked_proxies.items()}
+        if local_block_info:
+            blocked_reasons.update(dict.fromkeys(get_local_hostnames(ctx), local_block_info[2]))
         for b_host, wp_dirs in wp_mirrors_by_host.items():
-            if b_host not in blocked_proxies:
-                for wp_dir in wp_dirs:
+            for wp_dir in wp_dirs:
+                if b_host not in blocked_reasons:
                     tx.stage_delete(wp_dir / ".php_maintenance")
+                    continue
+                reasons = blocked_reasons[b_host]
+                tx.stage_write(wp_dir / ".php_maintenance", "\n".join(reasons or ["Maintenance PHP"]) + "\n", mode=0o644)
+                adapter.enable_apache_modules(["substitute", "filter"])
+                conf_blocks.append(build_static_fallback_banner_block(wp_dir, reasons))
 
         need_static_fallback = bool(static_fallback_hosts or (local_block_info and has_local_static))
         if has_local_static:

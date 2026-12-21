@@ -9,6 +9,7 @@ from guardian.context import ExecutionContext
 from guardian.modules import php
 from guardian.modules.php import (
     PHP_NET_ACTIVE_RELEASES_URL,
+    PhpGuardianModule,
     build_local_php_exposure_conf,
     discover_apache_proxies,
     evaluate_php_version,
@@ -137,3 +138,44 @@ def test_osv_outage_is_tolerated_per_run_not_per_backend(temp_env, monkeypatch):
         ctx = _make_context(temp_env)
         blocked_by_run.append([evaluate_php_version(ctx, "8.5.14", PHP_NET_STATE, max_failures=3)[0] for _backend in range(5)])
     assert blocked_by_run == [[False] * 5, [False] * 5, [False] * 5, [True] * 5]
+
+
+def test_local_php_block_keeps_the_static_mirrors_available(temp_env, monkeypatch):
+    root, cfg_dir, state_dir = temp_env
+    (root / "etc" / "os-release").write_text("ID=debian\nVERSION_ID=12\n", encoding="utf-8")
+    cfg = load_merged_config(cfg_dir, state_dir)
+    cfg.wordpress_static.storage_root = root / "mirrors"
+    mirrors = {host: root / "mirrors" / name for host, name in (("127.0.0.1", "local"), ("wp.example.org", "remote"))}
+    for mirror in mirrors.values():
+        mirror.mkdir(parents=True)
+        (mirror / "index.html").write_text("STATIC", encoding="utf-8")
+    sites = {m.name: {"internal_host": host, "target_dir": str(m)} for host, m in mirrors.items()}
+    (state_dir / "wp_static_state.json").write_text(json.dumps({"sites": sites}), encoding="utf-8")
+
+    runner = CommandRunner()
+    adapter = detect_os_adapter(runner, root_prefix=root)
+    monkeypatch.setattr(adapter, "is_apache_installed", lambda: True)
+    monkeypatch.setattr(adapter, "validate_apache_config", lambda: (True, "Syntax OK"))
+    monkeypatch.setattr(adapter, "reload_service", lambda svc: (True, "reloaded"))
+    for name in ("enable_apache_conf", "disable_apache_conf", "enable_apache_modules"):
+        monkeypatch.setattr(adapter, name, lambda arg: None)
+    monkeypatch.setattr(adapter, "set_local_php_engine", lambda enable, branch=None: None)
+    ctx = ExecutionContext(config=cfg, os_adapter=adapter, runner=runner, config_dir=cfg_dir, state_dir=state_dir)
+
+    def apply(local_block_info):
+        PhpGuardianModule()._apply_apache_and_ini_changes(
+            ctx,
+            target_branch=None,
+            installed_ver="8.5.13",
+            local_block_info=local_block_info,
+            blocked_proxies={},
+            backends_info={},
+        )
+        return [(m / ".php_maintenance").exists() for m in mirrors.values()]
+
+    # Only the mirror of this server takes over, and the PHP block spares every mirror (".../index.php/page/index.html").
+    assert apply(("8.5.13", "8.5.14", ["Version obsolete"])) == [True, False]
+    maintenance = (adapter.apache_conf_dropin_dir / "zzz-php-security-maintenance.conf").read_text(encoding="utf-8")
+    assert f'<Directory "{mirrors["127.0.0.1"]}">' in maintenance
+    assert php.get_php_request_expr(cfg) in maintenance
+    assert apply(None) == [False, False]

@@ -75,3 +75,27 @@ php_guardian --static-status
 sudo php_guardian --refresh-static
 sudo php_guardian --force-refresh-static
 ```
+
+---
+
+## Miroirs statiques WordPress
+
+Guardian trouve seul les sites WordPress déclarés par `ProxyPass`. Les autres (proxy par `RewriteRule`, WordPress hébergé sur ce serveur même) s'ajoutent dans `extra_sites`, sous la forme `<adresse publique>=<serveur WordPress>`. Exemple de `/etc/guardian/local.conf` :
+
+```ini
+[host]
+roles = php, apache
+
+# Miroirs seuls, sans le durcissement ni l'audit d'Apache
+[apache]
+enabled = false
+
+[wordpress_static]
+enabled = true
+extra_sites = https://www.example.org=https://wordpress.example.org https://www.example.org/equipe=https://127.0.0.1
+```
+
+- Les visiteurs extérieurs reçoivent toujours la copie ; les adresses de `internal_allowed_ips` reçoivent le WordPress. `?static=1` leur montre la vue extérieure.
+- Pour un site hébergé sur ce serveur, tout fichier PHP situé sous son adresse est refusé à l'extérieur.
+- Une copie existante reste servie pendant un blocage ou une panne du WordPress. `excluded_sites` retire un site.
+- Pour désactiver le module, retirez aussi sa configuration Apache : `a2disconf guardian-wp-static && systemctl reload apache2`.

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import html
 import http.client
 import json
 import logging
@@ -28,6 +29,7 @@ from guardian.modules.php import (
     INTERNAL_PROBE_SSL_CTX,
     collect_vhost_excluded_subpaths,
     discover_apache_proxies,
+    get_local_hostnames,
 )
 from guardian.transaction import atomic_write_text
 
@@ -44,7 +46,7 @@ STATIC_EXTENSIONS = frozenset(
         ".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
         ".pdf", ".zip", ".tar", ".gz", ".woff", ".woff2", ".ttf", ".eot", ".otf",
         ".xml", ".txt", ".json", ".ics", ".webmanifest", ".mp4", ".webm", ".ogg", ".mp3",
-        ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
+        ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".html", ".htm",
     }
 )
 
@@ -114,6 +116,7 @@ class WordPressSiteTarget:
     target_dir: Path
     excluded_subpaths: Set[str] = field(default_factory=set)
     conf_files: Set[Path] = field(default_factory=set)
+    is_local: bool = False  # run by this very Apache (extra_sites only)
 
 
 @dataclass
@@ -431,11 +434,12 @@ class WordPressStaticCrawler:
         self.new_asset_meta: Dict[str, Dict[str, str]] = {}
 
         self.client = _build_client(site, timeout=self.timeout)
-        self.staging_dir = site.target_dir.parent / f".{site.slug}_staging_{os.getpid()}"
+        self.staging_dir = site.target_dir.parent / f".{site.slug}_staging"
         self.raw_html_dir = self.staging_dir / ".raw_html"
 
         self.visited_urls: Set[str] = set()
         self.failed_urls: Dict[str, str] = {}
+        self.keep_missing = False  # the mirror holds pages or files that did not answer this time
         self.url_map: Dict[str, str] = {}
         self.query_variant_counts: Dict[str, int] = {}
         self.total_bytes = 0
@@ -516,8 +520,8 @@ class WordPressStaticCrawler:
         else:
             rel_site_path = path.lstrip("/")
 
-        if not rel_site_path:
-            return "index.html", f"{bp}/" if bp else "/", None
+        if not rel_site_path and not parsed.query:
+            return "index.html", f"{bp}/", None
 
         _, ext = os.path.splitext(rel_site_path)
         ext = ext.lower()
@@ -561,9 +565,26 @@ class WordPressStaticCrawler:
         if self.total_bytes + len(content) > self.max_bytes:
             raise RuntimeError(f"Quota disque depasse ({self.max_bytes // (1024 * 1024)} Mo) pour {self.site.slug}")
         dest = self.staging_dir / rel_path
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+        except (FileExistsError, IsADirectoryError, NotADirectoryError):
+            logger.warning("[wp_static] %s : %s est a la fois un fichier et un dossier, une version ignoree.", self.site.slug, rel_path)
+            return
         self.total_bytes += len(content)
+
+    def _record_failure(self, url: str, resp: Optional[HttpResponseData]) -> None:
+        """Unless the page or file is gone or moved, the version already in the mirror stays in use."""
+        self.failed_urls[url] = f"HTTP {resp.status}" if resp else "unreachable"
+        if resp and 300 <= resp.status < 500 and resp.status != 429:
+            return
+        meta = self.previous_asset_meta.get(url, {})
+        rel_path, web_path, _ = self.map_url_to_storage(url, meta.get("content_type", ""))
+        if (self.site.target_dir / rel_path).exists():
+            self.keep_missing = True
+            self.url_map[url] = web_path
+            if meta:
+                self.new_asset_meta[url] = meta
 
     def _discover_seeds(self) -> Set[str]:
         seeds: Set[str] = {_prefix_url(self.site, "/"), _prefix_url(self.site, "/robots.txt")}
@@ -599,7 +620,8 @@ class WordPressStaticCrawler:
                 continue
             seen_sitemaps.add(sm_url)
             resp = self.client.get(sm_url)
-            if not resp or resp.status != 200:
+            if resp is None or resp.status != 200:
+                self._record_failure(sm_url, resp)
                 continue
             try:
                 root = ET.fromstring(resp.body)
@@ -710,22 +732,18 @@ class WordPressStaticCrawler:
                 cond_headers["If-Modified-Since"] = prev["last_modified"]
 
         resp = self.client.get(url, extra_headers=cond_headers or None)
-        if resp is None:
-            self.failed_urls[url] = "unreachable"
-            return
-
-        if resp.status == 304 and local_existing and local_existing.exists():
+        if resp and resp.status == 304 and local_existing and local_existing.exists():
             content = local_existing.read_bytes()
             content_type = prev.get("content_type", "")
             etag = prev.get("etag", "")
             last_mod = prev.get("last_modified", "")
-        elif resp.status == 200:
+        elif resp and resp.status == 200:
             content = resp.body
             content_type = resp.content_type
             etag = resp.header("etag")
             last_mod = resp.header("last-modified")
         else:
-            self.failed_urls[url] = f"HTTP {resp.status}"
+            self._record_failure(url, resp)
             return
 
         local_rel, web_path, sec_rel = self.map_url_to_storage(url, content_type)
@@ -747,7 +765,14 @@ class WordPressStaticCrawler:
             "content_type": content_type,
         }
 
-    def _rewrite_html(self, html_text: str) -> str:
+    def _rewrite_html(self, html_text: str, page_url: str) -> str:
+        # Links relative to the page first become absolute: the mirror may store the page at another depth.
+        html_text = re.sub(
+            r"""(?<=[\s"'])((?:href|src|action)=)(["'])(?![a-z][a-z0-9+.-]*:|[/#{$<])([^"']+)\2""",
+            lambda m: f"{m[1]}{m[2]}{self.normalize_url(html.unescape(m[3]), page_url) or m[3]}{m[2]}",
+            html_text,
+            flags=re.I,
+        )
         for orig_url, static_path in self.url_map.items():
             parsed = urllib.parse.urlparse(orig_url)
             html_text = html_text.replace(f'"{orig_url}"', f'"{static_path}"')
@@ -757,7 +782,6 @@ class WordPressStaticCrawler:
                 html_text = html_text.replace(f'"{rel_ver}"', f'"{static_path}"')
                 html_text = html_text.replace(f"'{rel_ver}'", f"'{static_path}'")
 
-        bp_prefix = "" if self.site.base_path == "/" else self.site.base_path.rstrip("/")
         for host in (
             f"https://{self.site.internal_host}",
             f"http://{self.site.internal_host}",
@@ -766,8 +790,8 @@ class WordPressStaticCrawler:
         ):
             html_text = html_text.replace(f'"{host}/', '"/')
             html_text = html_text.replace(f"'{host}/", "'/")
-            html_text = html_text.replace(f'"{host}"', f'"{bp_prefix or "/"}"')
-            html_text = html_text.replace(f"'{host}'", f"'{bp_prefix or '/'}'")
+            html_text = html_text.replace(f'"{host}"', '"/"')
+            html_text = html_text.replace(f"'{host}'", "'/'")
 
         if self.is_lix_theme:
             html_text = re.sub(r"/(?:centauri/)+(wp-content/)", r"/\1", html_text)
@@ -789,9 +813,13 @@ class WordPressStaticCrawler:
 
     def _deploy_staging_to_target(self) -> None:
         self.site.target_dir.mkdir(parents=True, exist_ok=True)
+        if self.keep_missing:
+            logger.warning("[wp_static] %s : copie partielle, les pages sans reponse gardent leur version precedente.", self.site.slug)
         rsync_bin = shutil.which("rsync")
         if rsync_bin and os.name == "posix":
-            cmd = [rsync_bin, "-a", "--delete", "--exclude", "/.php_maintenance"]
+            cmd = [rsync_bin, "-a", "--exclude", "/.php_maintenance"]
+            if not self.keep_missing:
+                cmd.append("--delete")
             for p in self.site.excluded_subpaths:
                 clean = p.strip("/")
                 if clean:
@@ -800,7 +828,7 @@ class WordPressStaticCrawler:
             subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
         else:
             protected = {p.strip("/").split("/")[0] for p in self.site.excluded_subpaths if p.strip("/")} | {".php_maintenance"}
-            for existing in list(self.site.target_dir.iterdir()):
+            for existing in [] if self.keep_missing else list(self.site.target_dir.iterdir()):
                 if existing.name in protected:
                     continue
                 if existing.is_dir():
@@ -860,28 +888,22 @@ class WordPressStaticCrawler:
                     for fut in as_completed(futures):
                         url = futures[fut]
                         resp = fut.result()
-                        if resp is None:
-                            self.failed_urls[url] = "unreachable"
-                            continue
-                        if resp.status != 200:
-                            self.failed_urls[url] = f"HTTP {resp.status}"
+                        if _is_broken_wp_response(resp):
+                            self._record_failure(url, resp)
                             continue
 
                         ct = resp.content_type
                         if "text/html" in ct:
-                            if _is_broken_wp_response(resp):
-                                self.failed_urls[url] = "WordPress fatal/DB error"
-                                continue
                             html_text = resp.text
                             local_rel, web_path, _ = self.map_url_to_storage(url, ct)
                             self.url_map[url] = web_path
                             page_idx += 1
                             raw_file = self.raw_html_dir / f"{page_idx}.html"
                             raw_file.write_text(html_text, encoding="utf-8")
-                            staged_html_records.append((url, raw_file, local_rel))
+                            staged_html_records.append((resp.final_url, raw_file, local_rel))
                             self.total_pages += 1
 
-                            assets, child_pages = self._extract_from_html(html_text, url)
+                            assets, child_pages = self._extract_from_html(html_text, resp.final_url)
                             discovered_assets.update(assets)
                             for cp in child_pages:
                                 if cp not in self.visited_urls:
@@ -903,8 +925,8 @@ class WordPressStaticCrawler:
                         fut.result()
 
             # Stream-rewrite HTML files from disk and clean temporary raw HTML folder.
-            for _, raw_file, local_rel in staged_html_records:
-                rewritten = self._rewrite_html(raw_file.read_text(encoding="utf-8"))
+            for page_url, raw_file, local_rel in staged_html_records:
+                rewritten = self._rewrite_html(raw_file.read_text(encoding="utf-8"), page_url)
                 self._save_bytes(local_rel, rewritten.encode("utf-8"))
 
             shutil.rmtree(str(self.raw_html_dir), ignore_errors=True)
@@ -976,6 +998,9 @@ def build_apache_wp_static_conf(
         "  Options -Indexes +FollowSymLinks",
         "  AllowOverride None",
         "  Require all granted",
+        r'  <FilesMatch "\.(php|phtml|phar)$">',
+        "    SetHandler None",
+        "  </FilesMatch>",
         "</Directory>",
         "",
         "<IfModule mod_rewrite.c>",
@@ -991,16 +1016,14 @@ def build_apache_wp_static_conf(
         base_path = site.base_path.rstrip("/") or "/"
         maint_flag = site.target_dir / ".php_maintenance"
 
-        # Build host + path + sibling exclusions condition.
-        scope_parts = [f"%{{HTTP_HOST}} =~ m#^{host_re}(:[0-9]+)?$#i"]
+        # Build host + path + sibling exclusions condition (SERVER_NAME: Host header without its port or final dot).
+        scope_parts = [f"%{{SERVER_NAME}} =~ m#^{host_re}$#i"]
         if base_path != "/":
             scope_parts.append(f"%{{REQUEST_URI}} =~ m#^{re.escape(base_path)}(/|$)#")
 
-        excl = sorted({"~", *(p.strip("/") for p in site.excluded_subpaths if p.strip("/"))})
-        if excl:
-            # Exclude /~* and sibling app prefixes (unless base_path itself is under one, handled by prefix match).
-            sub_alts = ["~"] + [f"{re.escape(p)}(/|$)" for p in excl if f"/{p}" != base_path]
-            scope_parts.append(f"!(%{{REQUEST_URI}} =~ m#^/(?:{'|'.join(sub_alts)})#)")
+        # Exclude /~* and the apps living below the site.
+        siblings = "|".join(["~", *(f"{re.escape(p.strip('/'))}(/|$)" for p in sorted(site.excluded_subpaths))])
+        scope_parts.append(f"!(%{{REQUEST_URI}} =~ m#^/(?:{siblings})#)")
 
         scope_expr = " && ".join(scope_parts)
 
@@ -1025,58 +1048,62 @@ def build_apache_wp_static_conf(
 
         # Escape embedded double quotes if any (none expected, keep safe).
         safe_expr = cond_expr.replace('"', '\\"')
+        prefix = "" if base_path == "/" else re.escape(base_path)
+        public_url = f"{site.public_scheme}://{site.public_host}%{{REQUEST_URI}}"
+        tdir = site.target_dir
+        when_static = f"  RewriteCond %{{ENV:{env_var}}} =1"
+
+        # Decided by mod_rewrite, on the decoded path: SetEnvIfExpr only sees the raw one and would miss "/%62log/".
         lines.extend(
             [
                 f"# --- Site WordPress : {site.public_host}{base_path} (mode={site.mode}, backend={site.internal_host}) ---",
-                "<IfModule mod_setenvif.c>",
-                f'  SetEnvIfExpr "{safe_expr}" no-proxy=1 {env_var}=1',
-                "</IfModule>",
                 "<IfModule mod_rewrite.c>",
+                f'  RewriteCond expr "{safe_expr}"',
+                f"  RewriteRule ^ - [E=no-proxy:1,E={env_var}:1]",
+                "",
             ]
         )
-
-        tdir = str(site.target_dir)
-        if base_path == "/":
+        if site.public_scheme == "https":
+            # These rules run before those of the virtual host, its own redirection to HTTPS included.
             lines.extend(
                 [
-                    f"  RewriteCond %{{ENV:{env_var}}} =1",
-                    r"  RewriteRule ^/(?:wp-admin|wp-login\.php|xmlrpc\.php)(?:/|$) - [F,L]",
+                    when_static,
+                    "  RewriteCond %{HTTPS} !=on",
+                    "  RewriteCond %{HTTP:X-Forwarded-Proto} !=https",
+                    rf"  RewriteRule ^/(?!\.well-known/) {public_url} [R=301,L]",
                     "",
-                    f"  RewriteCond %{{ENV:{env_var}}} =1",
-                    f'  RewriteCond "{tdir}/index.html" -f',
-                    f'  RewriteRule ^/?$ "{tdir}/index.html" [L]',
-                    "",
-                    f"  RewriteCond %{{ENV:{env_var}}} =1",
-                    f'  RewriteCond "{tdir}/$1" -f',
-                    f'  RewriteRule ^/(.+)$ "{tdir}/$1" [L]',
-                    "",
-                    f"  RewriteCond %{{ENV:{env_var}}} =1",
-                    f'  RewriteCond "{tdir}/$1/index.html" -f',
-                    f'  RewriteRule ^/(.+?)/?$ "{tdir}/$1/index.html" [L]',
                 ]
             )
-        else:
-            bp_clean = re.escape(base_path.lstrip("/"))
+        lines.extend(
+            [
+                when_static,
+                rf"  RewriteRule ^{prefix}/(?:wp-admin|wp-login\.php|xmlrpc\.php)(?:/|$) - [F,L]",
+                "",
+                when_static,
+                f'  RewriteCond "{tdir}$1/index.html" -f',
+                f"  RewriteRule ^{prefix}(|/.*[^/])$ {public_url}/ [R=301,L]",
+                "",
+                when_static,
+                f'  RewriteCond "{tdir}$1" -f',
+                f'  RewriteRule ^{prefix}(/.*[^/])$ "{tdir}$1" [L]',
+                "",
+                when_static,
+                f'  RewriteCond "{tdir}$1index.html" -f',
+                f'  RewriteRule ^{prefix}(/(?:.*/)?)$ "{tdir}$1index.html" [L]',
+                "</IfModule>",
+                "",
+            ]
+        )
+        if site.is_local:
+            # This very Apache runs the site: no proxy to cut, so its PHP is refused to whoever gets the mirror.
             lines.extend(
                 [
-                    f"  RewriteCond %{{ENV:{env_var}}} =1",
-                    rf"  RewriteRule ^/{bp_clean}/(?:wp-admin|wp-login\.php|xmlrpc\.php)(?:/|$) - [F,L]",
+                    rf"""<If "reqenv('{env_var}') == '1' && %{{REQUEST_FILENAME}} =~ m#\.(php|phtml|phar)$#i">""",
+                    "  Require all denied",
+                    "</If>",
                     "",
-                    f"  RewriteCond %{{ENV:{env_var}}} =1",
-                    f'  RewriteCond "{tdir}/index.html" -f',
-                    f'  RewriteRule ^/{bp_clean}/?$ "{tdir}/index.html" [L]',
-                    "",
-                    f"  RewriteCond %{{ENV:{env_var}}} =1",
-                    f'  RewriteCond "{tdir}/$1" -f',
-                    f'  RewriteRule ^/{bp_clean}/(.+)$ "{tdir}/$1" [L]',
-                    "",
-                    f"  RewriteCond %{{ENV:{env_var}}} =1",
-                    f'  RewriteCond "{tdir}/$1/index.html" -f',
-                    f'  RewriteRule ^/{bp_clean}/(.+?)/?$ "{tdir}/$1/index.html" [L]',
                 ]
             )
-
-        lines.extend(["</IfModule>", ""])
 
     return "\n".join(lines)
 
@@ -1122,7 +1149,8 @@ def discover_wordpress_targets(ctx: "ExecutionContext") -> List[WordPressSiteTar
         return []
 
     excluded_map = collect_vhost_excluded_subpaths(ctx) if adapter.is_apache_installed() else {}
-    global_excl = excluded_map.get("*", set()) | {"guardian"}
+    global_excl = excluded_map.get("*", set()) | {"/guardian"}
+    local_hosts = get_local_hostnames(ctx)
 
     raw_routes: List[Dict[str, Any]] = []
     if adapter.is_apache_installed():
@@ -1148,6 +1176,8 @@ def discover_wordpress_targets(ctx: "ExecutionContext") -> List[WordPressSiteTar
                     "conf_file": None,
                 }
             )
+            if bp != "/":
+                excluded_map.setdefault(pub_h, set()).add(bp)
 
     state = _load_wp_state(ctx.state_dir)
     det_cache = state.setdefault("detection", {})
@@ -1174,7 +1204,9 @@ def discover_wordpress_targets(ctx: "ExecutionContext") -> List[WordPressSiteTar
                 targets_by_slug[slug].conf_files.add(route["conf_file"])
             continue
 
-        vhost_excl = set(global_excl) | excluded_map.get(pub_host, set())
+        # Only the apps living below the site are siblings: its own path in the list would exclude its every page.
+        site_root = "" if base_path == "/" else base_path
+        siblings = global_excl | excluded_map.get(pub_host, set())
         site = WordPressSiteTarget(
             slug=slug,
             public_host=pub_host,
@@ -1186,11 +1218,16 @@ def discover_wordpress_targets(ctx: "ExecutionContext") -> List[WordPressSiteTar
             internal_scheme=parsed_b.scheme or "http",
             mode=mode,
             target_dir=wp_cfg.storage_root / slug,
-            excluded_subpaths=vhost_excl,
+            excluded_subpaths={p for p in siblings if p.startswith(f"{site_root}/")},
             conf_files={route["conf_file"]} if route.get("conf_file") else set(),
+            is_local=int_host in local_hosts,
         )
 
-        # Skip if backend is currently marked unhealthy/blocked by PhpGuardianModule.
+        # A mirror on disk settles it: a blocked or unreachable backend must never take its site out of the shield.
+        if (site.target_dir / "index.html").exists():
+            targets_by_slug[slug] = site
+            continue
+
         cached_det = det_cache.get(slug, {})
         is_wp: Optional[bool] = None
         if cached_det:
@@ -1305,7 +1342,7 @@ class WordPressStaticModule(GuardianModule):
             )
 
             mirror_exists = (site.target_dir / "index.html").exists()
-            if site.internal_host in ctx.blocked_proxy_hosts:
+            if site.internal_host in ctx.blocked_proxy_hosts or (site.target_dir / ".php_maintenance").exists():
                 logger.warning(
                     "[wp_static] Backend %s bloque/en maintenance : miroir statique %s conserve sans ecrasement.",
                     site.internal_host,
@@ -1396,7 +1433,7 @@ class WordPressStaticModule(GuardianModule):
             reload_fn=lambda: adapter.reload_service(adapter.apache_service_name),
         )
         if conf_content:
-            adapter.enable_apache_modules(["rewrite", "setenvif", "headers", "mime", "substitute", "filter"])
+            adapter.enable_apache_modules(["rewrite", "headers", "mime", "substitute", "filter"])
             _ensure_vhosts_rewrite_engine(tx, [s for s in sites if (s.target_dir / "index.html").exists()])
             if tx.stage_write(conf_path, conf_content, mode=0o644):
                 tx.stage_hook(
